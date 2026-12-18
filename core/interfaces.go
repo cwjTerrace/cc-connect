@@ -448,6 +448,12 @@ type UserInputSteerer interface {
 	SteerUserInput(prompt string) (bool, error)
 }
 
+// MessageSteerer inserts ordinary user input into an active turn. A false,
+// nil result means no input was accepted and the caller may queue it.
+type MessageSteerer interface {
+	SteerMessage(prompt, messageID string, images []ImageAttachment, files []FileAttachment) (bool, error)
+}
+
 // ToolAuthorizer is an optional interface for agents that support dynamic tool authorization.
 type ToolAuthorizer interface {
 	AddAllowedTools(tools ...string) error

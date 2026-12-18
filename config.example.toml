@@ -799,6 +799,12 @@ level = "info" # debug, info, warn, error
 
 [[projects]]
 name = "my-backend"
+# message_delivery_mode = "queue"  # queue | merge | steer (Codex app_server)
+# queue: process each message after the current turn; merge: combine pending
+# messages from the same sender and chat into one next turn; steer: inject
+# into the current turn when supported, otherwise queue.
+# queue：逐条排队；merge：同一发送者、同一会话的待处理消息合并成下一轮；
+# steer：运行中插话（Codex 需 backend = "app_server"），不支持时排队。
 # reply_footer = false             # Master toggle for the per-turn reply footer (default: true / show)
 #                                   # 每条助手回复底部状态 footer 总开关（默认 true 显示）
 # show_context_indicator = false   # Hide the footer's first line: model · [effort ·] out/in/cw/cr · ctx % (default: true)

@@ -3693,3 +3693,21 @@ func TestRemoveGlobalProvider_CleansUpProviderRefs(t *testing.T) {
 		t.Errorf("proj2 provider_refs: want [], got %v", refs2)
 	}
 }
+
+func TestMessageDeliveryModeConfig(t *testing.T) {
+	for _, mode := range []string{"queue", "merge", "steer", "invalid"} {
+		t.Run(mode, func(t *testing.T) {
+			fixture := strings.Replace(projectWithResetOnIdleFixture, "reset_on_idle_mins = 60", "reset_on_idle_mins = 60\nmessage_delivery_mode = \""+mode+"\"", 1)
+			cfg, err := Load(writeConfigFixture(t, fixture))
+			if mode == "invalid" {
+				if err == nil || !strings.Contains(err.Error(), "message_delivery_mode") {
+					t.Fatalf("expected delivery-mode validation error, got %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.Projects[0].MessageDeliveryMode != mode {
+				t.Fatalf("delivery mode %q failed to load: %v", mode, err)
+			}
+		})
+	}
+}

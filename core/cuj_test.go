@@ -72,6 +72,97 @@ func TestCUJ_A8_ImmediateReceiptsDuringStartupAndQueue(t *testing.T) {
 	env.assertReceipts("first", "second")
 }
 
+func TestCUJ_A10_MergeQueuedMessages(t *testing.T) {
+	env := newReceiptAckEnv(t, nil)
+	env.engine.SetMessageDeliveryMode("merge")
+	env.send("first", "first task", 1000)
+	env.awaitStartup()
+	close(env.startup.release)
+	env.awaitSendCount(1)
+
+	env.send("second", "add a table", 2000)
+	env.send("third", "include totals", 3000)
+	env.assertReceipts("first", "second", "third")
+	env.startup.session.events <- Event{Type: EventResult, Content: "first answer", Done: true}
+	env.awaitVisible("first answer")
+	env.awaitSendCount(2)
+
+	env.startup.session.sendMu.Lock()
+	prompt := env.startup.session.sendCalls[1]
+	env.startup.session.sendMu.Unlock()
+	if !strings.Contains(prompt, "add a table\n\ninclude totals") {
+		t.Fatalf("next turn prompt = %q, want both messages in arrival order", prompt)
+	}
+	env.startup.session.events <- Event{Type: EventResult, Content: "table and totals", Done: true}
+	env.awaitVisible("table and totals")
+	env.waitFor("merged turn idle", 3*time.Second, func() bool {
+		return !env.engine.sessions.GetOrCreateActive("test:receipt-user").Busy()
+	})
+	env.startup.session.sendMu.Lock()
+	defer env.startup.session.sendMu.Unlock()
+	if len(env.startup.session.sendCalls) != 2 {
+		t.Fatalf("agent sends = %v, want exactly two turns", env.startup.session.sendCalls)
+	}
+	env.assertReceipts("first", "second", "third")
+}
+
+type steeringCUJSession struct {
+	*receiptAgentSession
+	steered chan string
+}
+
+func (s *steeringCUJSession) SteerMessage(prompt, _ string, _ []ImageAttachment, _ []FileAttachment) (bool, error) {
+	s.steered <- prompt
+	return true, nil
+}
+
+func TestCUJ_A11_SteerOrdinaryMessages(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	s := &steeringCUJSession{
+		receiptAgentSession: &receiptAgentSession{queuingAgentSession: newQueuingSession("steer-session")},
+		steered:             make(chan string, 2),
+	}
+	e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	env := &cujEnv{t: t, engine: e, plat: p}
+	e.SetMessageDeliveryMode("steer")
+	send := func(id, content string) {
+		e.ReceiveMessage(p, &Message{SessionKey: "test:steer-user", Platform: p.Name(), UserID: "steer-user", MessageID: id, Content: content, ReplyCtx: id})
+	}
+	send("one", "start task")
+	env.waitFor("initial send", 3*time.Second, func() bool {
+		s.sendMu.Lock()
+		defer s.sendMu.Unlock()
+		return len(s.sendCalls) == 1
+	})
+	send("two", "include totals")
+	send("three", "keep it brief")
+	for _, want := range []string{"include totals", "keep it brief"} {
+		select {
+		case prompt := <-s.steered:
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("steered prompt = %q, want %q", prompt, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("no input delivered to active turn")
+		}
+	}
+	s.events <- Event{Type: EventResult, Content: "brief totals", Done: true}
+	env.waitFor("steered result", 3*time.Second, func() bool {
+		for _, message := range p.getSent() {
+			if strings.Contains(message, "brief totals") && !e.sessions.GetOrCreateActive("test:steer-user").Busy() {
+				return true
+			}
+		}
+		return false
+	})
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if len(s.sendCalls) != 1 {
+		t.Fatalf("agent starts = %v, want one turn", s.sendCalls)
+	}
+}
+
 // psSupplementSession echoes the actual supplement while leaving the initial
 // task open. The engine still owns all command routing and turn completion.
 type psSupplementSession struct {

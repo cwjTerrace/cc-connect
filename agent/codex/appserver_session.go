@@ -36,6 +36,8 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+func (e *rpcError) Error() string { return strings.TrimSpace(e.Message) }
+
 type initResponse struct {
 	ProtocolVersion string `json:"protocolVersion"`
 }
@@ -570,6 +572,15 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 		return fmt.Errorf("codex app-server thread id is empty")
 	}
 
+	input := appServerUserInput(prompt, imagePaths)
+
+	if activeTurn != "" {
+		return s.steerTurn(threadID, activeTurn, input, true)
+	}
+	return s.startTurn(threadID, input, turnRevision)
+}
+
+func appServerUserInput(prompt string, imagePaths []string) []map[string]any {
 	input := make([]map[string]any, 0, 1+len(imagePaths))
 	input = append(input, map[string]any{
 		"type":          "text",
@@ -583,11 +594,56 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 		})
 	}
 
-	if activeTurn != "" {
-		return s.steerTurn(threadID, activeTurn, input)
-	}
-	return s.startTurn(threadID, input, turnRevision)
+	return input
 }
+
+// SteerMessage is distinct from Send: it cannot accidentally start a new
+// turn when the previous one completed before the message was delivered.
+func (s *appServerSession) SteerMessage(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (bool, error) {
+	s.stateMu.Lock()
+	turnID := s.currentTurn
+	s.stateMu.Unlock()
+	if turnID == "" || !s.alive.Load() {
+		return false, nil
+	}
+	if len(files) > 0 {
+		prompt = core.AppendFileRefs(prompt, core.SaveFilesToDisk(s.workDir, messageID, files))
+	}
+	prompt, imagePaths, err := s.stageImages(prompt, images)
+	if err != nil {
+		return false, err
+	}
+	s.stateMu.Lock()
+	active := s.currentTurn == turnID
+	s.stateMu.Unlock()
+	if !active {
+		return false, nil
+	}
+	if err := s.steerTurn(s.CurrentSessionID(), turnID, appServerUserInput(prompt, imagePaths), false); err != nil {
+		// A definitive server-side rejection means this input was never
+		// accepted. Queue it if the expected turn has already ended.
+		var rejected *rpcError
+		if errors.As(err, &rejected) && rejected.Code == -32602 {
+			message := strings.ToLower(rejected.Message)
+			noActiveTurn := strings.Contains(message, "expectedturnid does not match active turn") ||
+				strings.Contains(message, "no active turn")
+			s.stateMu.Lock()
+			changed := s.currentTurn != turnID
+			if noActiveTurn && !changed {
+				s.currentTurn = ""
+				s.turnRevision++
+			}
+			s.stateMu.Unlock()
+			if changed || noActiveTurn {
+				return false, nil
+			}
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+var _ core.MessageSteerer = (*appServerSession)(nil)
 
 func (s *appServerSession) startTurn(threadID string, input []map[string]any, turnRevision uint64) error {
 	params := map[string]any{
@@ -629,7 +685,7 @@ func (s *appServerSession) startTurn(threadID string, input []map[string]any, tu
 	return nil
 }
 
-func (s *appServerSession) steerTurn(threadID, expectedTurnID string, input []map[string]any) error {
+func (s *appServerSession) steerTurn(threadID, expectedTurnID string, input []map[string]any, resetOnError bool) error {
 	params := map[string]any{
 		"threadId":       threadID,
 		"expectedTurnId": expectedTurnID,
@@ -639,7 +695,7 @@ func (s *appServerSession) steerTurn(threadID, expectedTurnID string, input []ma
 	var resp turnSteerResponse
 	if err := s.request("turn/steer", params, &resp); err != nil {
 		s.stateMu.Lock()
-		if s.currentTurn == expectedTurnID {
+		if resetOnError && s.currentTurn == expectedTurnID {
 			// A turn can finish before its delayed turn/start response is
 			// installed. Do not strand every later message on a stale ID;
 			// the next user message gets a normal turn/start instead.
@@ -1909,7 +1965,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	select {
 	case resp := <-ch:
 		if resp.Error != nil {
-			return fmt.Errorf("%s", strings.TrimSpace(resp.Error.Message))
+			return resp.Error
 		}
 		if out != nil {
 			if err := json.Unmarshal(resp.Result, out); err != nil {

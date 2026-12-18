@@ -635,7 +635,7 @@ func TestAppServerSession_SteerFailureDoesNotClearDifferentActiveTurn(t *testing
 	t.Cleanup(func() { _ = conn.Close() })
 	s.wg.Add(1)
 	go s.readLoop(conn)
-	err = s.steerTurn("thread-1", "turn-old", nil)
+	err = s.steerTurn("thread-1", "turn-old", nil, true)
 	if err == nil || !strings.Contains(err.Error(), "expectedTurnId") {
 		t.Fatalf("steer error = %v, want expectedTurnId failure without clearing the new turn", err)
 	}
@@ -1458,5 +1458,50 @@ func TestAppServerListenURL(t *testing.T) {
 		if got := appServerListenURL(in); got != want {
 			t.Errorf("appServerListenURL(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestAppServerSession_SteerMessageDoesNotStartIdleTurn(t *testing.T) {
+	s, _ := newSendTestSession(t, "")
+	accepted, err := s.SteerMessage("supplement", "msg", nil, nil)
+	if accepted || err != nil {
+		t.Fatalf("idle steer = %v, %v, want queue fallback", accepted, err)
+	}
+}
+
+func TestAppServerSession_SteerMessageActiveOrCompleted(t *testing.T) {
+	for _, completed := range []bool{false, true} {
+		t.Run(fmt.Sprint(completed), func(t *testing.T) {
+			s, stdin := newSendTestSession(t, "turn-1")
+			type result struct {
+				accepted bool
+				err      error
+			}
+			done := make(chan result, 1)
+			go func() {
+				accepted, err := s.SteerMessage("supplement", "msg", nil, nil)
+				done <- result{accepted, err}
+			}()
+			request := waitForClientRequest(t, stdin)
+			if request.Method != "turn/steer" || request.Params["expectedTurnId"] != "turn-1" {
+				t.Fatalf("request = %+v, want active turn steer", request)
+			}
+			response := rpcResponseEnvelope{ID: request.ID, Result: json.RawMessage(`{"turnId":"turn-1"}`)}
+			if completed {
+				response.Error = &rpcError{Code: -32602, Message: "expectedTurnId does not match active turn"}
+				s.stateMu.Lock()
+				s.currentTurn = ""
+				s.stateMu.Unlock()
+			}
+			s.handleResponse(response)
+			select {
+			case got := <-done:
+				if got.err != nil || got.accepted == completed {
+					t.Fatalf("steer = %+v, completed = %v", got, completed)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("steering response timed out")
+			}
+		})
 	}
 }

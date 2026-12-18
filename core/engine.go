@@ -428,6 +428,7 @@ type Engine struct {
 	agentSessionIdleTimeoutNanos atomic.Int64
 	agentSessionIdleSeq          atomic.Uint64
 	maxQueuedMessages            int
+	messageDeliveryMode          atomic.Uint32
 	dirHistory                   *DirHistory
 	baseWorkDir                  string
 	projectState                 *ProjectStateStore
@@ -570,6 +571,7 @@ type queuedMessage struct {
 
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
+	steerMu      sync.Mutex // serializes concurrent ordinary steering attempts
 	agentSession AgentSession
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
@@ -3380,6 +3382,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 				}
 			}
 		}
+		if e.trySteerBusyMessage(p, msg, interactiveKey, session, sessions) {
+			return
+		}
 		// ── end self-heal; queueing path below is unchanged ────────────────
 		// Session is busy — try to queue the message for the running turn
 		// so the agent processes it immediately after the current turn ends.
@@ -3725,8 +3730,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			state.mu.Unlock()
 			return
 		}
-		first := state.pendingMessages[0]
-		state.pendingMessages = state.pendingMessages[1:]
+		first := e.popQueuedMessageLocked(state)
 		state.mu.Unlock()
 		msg := &Message{MessageID: first.messageID, Platform: first.msgPlatform,
 			SessionKey: first.msgSessionKey, ChannelKey: first.channelKey,
@@ -7200,8 +7204,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 			}
 			if len(state.pendingMessages) > 0 {
-				queued := state.pendingMessages[0]
-				state.pendingMessages = state.pendingMessages[1:]
+				queued := e.popQueuedMessageLocked(state)
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
 				state.replyCtx = queued.replyCtx
@@ -7576,8 +7579,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			state.mu.Unlock()
 			continue
 		}
-		queued := state.pendingMessages[0]
-		state.pendingMessages = state.pendingMessages[1:]
+		queued := e.popQueuedMessageLocked(state)
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
 		state.currentMessageID = queued.messageID

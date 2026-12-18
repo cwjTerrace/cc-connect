@@ -521,6 +521,8 @@ type ProjectConfig struct {
 	Mode    string `toml:"mode,omitempty"`     // "" or "multi-workspace"
 	BaseDir string `toml:"base_dir,omitempty"` // parent dir for workspaces
 	SkipGit *bool  `toml:"skip_git,omitempty"`
+	// MessageDeliveryMode controls delivery of messages received during a turn.
+	MessageDeliveryMode string `toml:"message_delivery_mode,omitempty"` // queue, merge, steer
 	// WorkspaceInitAllowLocalPaths allows /workspace init and the conversational
 	// init flow to bind existing local directories. Default false keeps init
 	// limited to git URLs; use /workspace bind or /workspace route for explicit
@@ -1148,6 +1150,11 @@ func (c *Config) validateInternal(permissive bool) error {
 			if _, ok := proj.Agent.Options["work_dir"]; ok {
 				return fmt.Errorf("project %q: multi-workspace mode conflicts with agent work_dir (use base_dir instead)", proj.Name)
 			}
+		}
+		switch proj.MessageDeliveryMode {
+		case "", "queue", "merge", "steer":
+		default:
+			return fmt.Errorf("config: %s.message_delivery_mode must be queue, merge, or steer", prefix)
 		}
 		if proj.ResetOnIdleMins != nil && *proj.ResetOnIdleMins < 0 {
 			return fmt.Errorf("config: %s.reset_on_idle_mins must be >= 0", prefix)
